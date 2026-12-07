@@ -387,6 +387,7 @@ done
 
     #[test]
     fn squashfs_extractor_missing_binary_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
         let extractor = SquashfsExtractor {
             unsquashfs_bin: Some("/nonexistent/unsquashfs".into()),
             extra_args: Vec::new(),
@@ -396,7 +397,7 @@ done
                 Path::new("/dev/null"),
                 &[Component {
                     inner_path: "/usr/bin/steam".into(),
-                    dest: std::env::temp_dir().join("vivelite-missing-bin-dest"),
+                    dest: dir.path().join("missing-bin-dest"),
                 }],
             )
             .unwrap_err();
@@ -634,6 +635,7 @@ esac
 
     #[test]
     fn ext4_extractor_missing_binary_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
         let extractor = Ext4Extractor {
             debugfs_bin: Some("/nonexistent/debugfs".into()),
             extra_args: Vec::new(),
@@ -643,7 +645,7 @@ esac
                 Path::new("rootfs.img"),
                 &[Component {
                     inner_path: "/usr/lib/wine".into(),
-                    dest: std::env::temp_dir().join("vivelite-missing-debugfs-dest"),
+                    dest: dir.path().join("missing-debugfs-dest"),
                 }],
             )
             .unwrap_err();
