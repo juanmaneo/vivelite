@@ -570,6 +570,7 @@ fn usage() -> &'static str {
      cargo xtask extract <slot-image>\n\
      cargo xtask doctor\n\
      cargo xtask gpu-stress <case> [--timeout <secs>]\n\
+     # crash_* and invalid_* also need VIVELITE_HCF_ALLOW_CRASH=1 (isolated device only)\n\
      cargo xtask gfr-probe [--backend auto|amd|portable]\n\
      cargo xtask ui                   open the egui host dashboard\n\
      cargo xtask device-ui [--xr]     preview the iced overlay; --xr runs it on the compositor\n\

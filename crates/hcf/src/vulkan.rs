@@ -10,6 +10,9 @@
 //! Object lifetimes follow upstream HCF: every case object is a child of
 //! the `VkDevice` and is reclaimed by `vkDestroyDevice` in [`Gpu::drop`];
 //! like upstream, the never-signaled event is never explicitly destroyed.
+//! The crash cases that free their buffers before submitting
+//! ([`Recipe::frees_buffers_before_submit`]) destroy them on purpose: the
+//! submission then refers to freed memory, as upstream's `crash_*` cases do.
 
 #![allow(unsafe_code)]
 // The unsafe blocks below all carry SAFETY comments; the allow only
@@ -23,7 +26,7 @@ use std::time::Duration;
 use ash::vk;
 use ash::Entry;
 
-use crate::case::{buffer_init_words, Case, Recipe, ENTRIES};
+use crate::case::{buffer_init_words, BufferInit, Case, Recipe, ENTRIES};
 use crate::spirv::translate;
 
 /// How long the crash check waits on its fence before declaring a hang.
@@ -319,22 +322,40 @@ fn align_up(value: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize 
 /// upstream: `bufferIn` bound at offset 0, `bufferOut` at offset
 /// `BUFFER_BYTES`, one `HOST_VISIBLE|HOST_COHERENT` mapping for both.
 ///
-/// The device owns the allocation; no handle needs to outlive setup.
+/// Cases that do not free their buffers leave them to `vkDestroyDevice`;
+/// the freeing recipes destroy them early through [`free_buffers`].
 struct Buffers {
     input: vk::Buffer,
     output: vk::Buffer,
+    memory: vk::DeviceMemory,
 }
 
 /// Creates and initializes the SSBO pair for `case`.
 fn create_buffers(gpu: &Gpu, case: &Case) -> Result<Buffers, Error> {
-    let info = vk::BufferCreateInfo::default()
+    // Upstream `crash_copy` creates transfer-capable buffers; every other case
+    // only needs them as storage buffers.
+    let (input_usage, output_usage) = match case.init {
+        BufferInit::Transfer => (
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        ),
+        BufferInit::Default | BufferInit::K64 | BufferInit::MinusOne => (
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        ),
+    };
+    let input_info = vk::BufferCreateInfo::default()
         .size(BUFFER_BYTES)
-        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .usage(input_usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let output_info = vk::BufferCreateInfo::default()
+        .size(BUFFER_BYTES)
+        .usage(output_usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     // SAFETY: plain object creation on a live device.
-    let input = unsafe { gpu.device.create_buffer(&info, None) }.map_err(vk_err)?;
+    let input = unsafe { gpu.device.create_buffer(&input_info, None) }.map_err(vk_err)?;
     // SAFETY: plain object creation on a live device.
-    let output = unsafe { gpu.device.create_buffer(&info, None) }.map_err(vk_err)?;
+    let output = unsafe { gpu.device.create_buffer(&output_info, None) }.map_err(vk_err)?;
 
     // SAFETY: `input` is a valid buffer of this device.
     let input_requirements = unsafe { gpu.device.get_buffer_memory_requirements(input) };
@@ -387,7 +408,11 @@ fn create_buffers(gpu: &Gpu, case: &Case) -> Result<Buffers, Error> {
         gpu.device.unmap_memory(memory);
     }
 
-    Ok(Buffers { input, output })
+    Ok(Buffers {
+        input,
+        output,
+        memory,
+    })
 }
 
 /// The descriptor set, pipeline layout, shader module, and compute
@@ -399,8 +424,12 @@ struct Program {
     pipeline: vk::Pipeline,
 }
 
-/// Builds the SSBO descriptor set and the compute pipeline for `case`.
-fn create_program(gpu: &Gpu, buffers: &Buffers, case: &Case) -> Result<Program, Error> {
+/// Builds the SSBO descriptor set and the compute pipeline for `case`, or
+/// nothing for a shaderless case (upstream `crash_copy`).
+fn create_program(gpu: &Gpu, buffers: &Buffers, case: &Case) -> Result<Option<Program>, Error> {
+    if case.shader.is_none() {
+        return Ok(None);
+    }
     let bindings = [
         vk::DescriptorSetLayoutBinding {
             binding: 0,
@@ -502,11 +531,11 @@ fn create_program(gpu: &Gpu, buffers: &Buffers, case: &Case) -> Result<Program, 
     .pop()
     .expect("one pipeline was requested");
 
-    Ok(Program {
+    Ok(Some(Program {
         set,
         pipeline_layout,
         pipeline,
-    })
+    }))
 }
 
 /// The command pool and the case's command buffers.
@@ -520,7 +549,8 @@ struct Commands {
 fn create_commands(
     gpu: &Gpu,
     case: &Case,
-    program: &Program,
+    program: Option<&Program>,
+    ssbos: &Buffers,
     event: Option<vk::Event>,
 ) -> Result<Commands, Error> {
     let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family);
@@ -528,7 +558,12 @@ fn create_commands(
     let pool = unsafe { gpu.device.create_command_pool(&pool_info, None) }.map_err(vk_err)?;
 
     let count = match case.recipe {
-        Recipe::InfiniteLoop | Recipe::BinarySemaphoreWait | Recipe::HostTimelineSemaphore => 2,
+        Recipe::InfiniteLoop
+        | Recipe::BinarySemaphoreWait
+        | Recipe::HostTimelineSemaphore
+        | Recipe::CopyFreedBuffers
+        | Recipe::DispatchFreedBuffers
+        | Recipe::OutOfBoundsDispatch => 2,
         Recipe::HostEvent => 3,
     };
     let alloc_info = vk::CommandBufferAllocateInfo::default()
@@ -546,45 +581,78 @@ fn create_commands(
             gpu.device
                 .begin_command_buffer(cb, &begin)
                 .map_err(vk_err)?;
-            gpu.device
-                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, program.pipeline);
-            gpu.device.cmd_bind_descriptor_sets(
-                cb,
-                vk::PipelineBindPoint::COMPUTE,
-                program.pipeline_layout,
-                0,
-                std::slice::from_ref(&program.set),
-                &[],
-            );
-            gpu.device.cmd_dispatch(cb, 1, 1, 1);
-            // Only the first recipe buffer carries the case's own hang: a
-            // dispatch, then a wait on a never-signaled event, then another
-            // dispatch to see if commands execute after the wait. Later
-            // buffers are the plain "is anything still executing" submits
-            // (upstream's `primary_cb2`).
-            if i == 0 && case.recipe == Recipe::HostEvent {
-                // The event is created unsignaled and never signaled;
-                // upstream also never destroys it (the device reclaims it).
-                let event = event.expect("host-event recipe carries its event");
-                gpu.device.cmd_wait_events(
+            if case.recipe == Recipe::CopyFreedBuffers {
+                // Upstream `crash_copy`: copy the first 4 bytes of the input
+                // into the output. The buffers are freed before the submit.
+                let region = vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: 4,
+                };
+                gpu.device.cmd_copy_buffer(
                     cb,
-                    std::slice::from_ref(&event),
-                    vk::PipelineStageFlags::HOST,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    &[],
-                    &[],
+                    ssbos.input,
+                    ssbos.output,
+                    std::slice::from_ref(&region),
+                );
+            } else {
+                let program = program.expect("shader recipes carry a pipeline");
+                gpu.device
+                    .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, program.pipeline);
+                gpu.device.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    program.pipeline_layout,
+                    0,
+                    std::slice::from_ref(&program.set),
                     &[],
                 );
-                // Dispatch again to see if commands execute after the wait.
                 gpu.device.cmd_dispatch(cb, 1, 1, 1);
-            } else if i == 0 && case.recipe == Recipe::HostTimelineSemaphore {
-                gpu.device.cmd_dispatch(cb, 1, 1, 1);
+                // Only the first recipe buffer carries the case's own hang: a
+                // dispatch, then a wait on a never-signaled event, then another
+                // dispatch to see if commands execute after the wait. Later
+                // buffers are the plain "is anything still executing" submits
+                // (upstream's `primary_cb2`).
+                if i == 0 && case.recipe == Recipe::HostEvent {
+                    // The event is created unsignaled and never signaled;
+                    // upstream also never destroys it (the device reclaims it).
+                    let event = event.expect("host-event recipe carries its event");
+                    gpu.device.cmd_wait_events(
+                        cb,
+                        std::slice::from_ref(&event),
+                        vk::PipelineStageFlags::HOST,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                    // Dispatch again to see if commands execute after the wait.
+                    gpu.device.cmd_dispatch(cb, 1, 1, 1);
+                } else if i == 0 && case.recipe == Recipe::HostTimelineSemaphore {
+                    gpu.device.cmd_dispatch(cb, 1, 1, 1);
+                }
             }
             gpu.device.end_command_buffer(cb).map_err(vk_err)?;
         }
     }
 
     Ok(Commands { buffers })
+}
+
+/// Destroys the case's buffers and frees their memory before any submit.
+/// This is the deliberate invalid use of upstream's freeing crash cases: the
+/// recorded commands and the descriptor set still name these handles when the
+/// queue runs them, and the driver is expected to fault or reject that.
+fn free_buffers(gpu: &Gpu, buffers: Buffers) {
+    // SAFETY: the buffers and their memory were created on this device and
+    // are destroyed exactly once here. Nothing is pending on the queue yet;
+    // the stale handles are only used by the submission that follows, which
+    // is the invalid use under test.
+    unsafe {
+        gpu.device.destroy_buffer(buffers.input, None);
+        gpu.device.destroy_buffer(buffers.output, None);
+        gpu.device.free_memory(buffers.memory, None);
+    }
 }
 
 /// Submits one command buffer to the case's queue, no fence (upstream
@@ -675,6 +743,11 @@ fn run_recipe(
             submit(gpu, cbs[0])?;
             // Expected to block until the driver resets the GPU, or until
             // the watchdog fires.
+            wait_idle(gpu)
+        }
+        Recipe::CopyFreedBuffers | Recipe::DispatchFreedBuffers | Recipe::OutOfBoundsDispatch => {
+            eprintln!("hcf: submit (crash workload)...");
+            submit(gpu, cbs[0])?;
             wait_idle(gpu)
         }
         Recipe::HostEvent => {
@@ -839,7 +912,12 @@ pub fn execute(case: &Case) -> Result<Outcome, Error> {
             }
             .map_err(vk_err)?,
         ),
-        Recipe::InfiniteLoop | Recipe::BinarySemaphoreWait | Recipe::HostTimelineSemaphore => None,
+        Recipe::InfiniteLoop
+        | Recipe::BinarySemaphoreWait
+        | Recipe::HostTimelineSemaphore
+        | Recipe::CopyFreedBuffers
+        | Recipe::DispatchFreedBuffers
+        | Recipe::OutOfBoundsDispatch => None,
     };
     let semaphore = match case.recipe {
         Recipe::BinarySemaphoreWait => Some(
@@ -851,7 +929,12 @@ pub fn execute(case: &Case) -> Result<Outcome, Error> {
             }
             .map_err(vk_err)?,
         ),
-        Recipe::InfiniteLoop | Recipe::HostEvent | Recipe::HostTimelineSemaphore => None,
+        Recipe::InfiniteLoop
+        | Recipe::HostEvent
+        | Recipe::HostTimelineSemaphore
+        | Recipe::CopyFreedBuffers
+        | Recipe::DispatchFreedBuffers
+        | Recipe::OutOfBoundsDispatch => None,
     };
     let timeline_semaphores = if require_timeline {
         Some([
@@ -862,7 +945,10 @@ pub fn execute(case: &Case) -> Result<Outcome, Error> {
         None
     };
 
-    let commands = create_commands(&gpu, case, &program, event)?;
+    let commands = create_commands(&gpu, case, program.as_ref(), &buffers, event)?;
+    if case.recipe.frees_buffers_before_submit() {
+        free_buffers(&gpu, buffers);
+    }
     let (recipe_cbs, check_cb) = commands.buffers.split_at(commands.buffers.len() - 1);
 
     let recipe = run_recipe(&gpu, case, recipe_cbs, semaphore, timeline_semaphores)?;

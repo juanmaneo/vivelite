@@ -9,9 +9,13 @@
 //! Exit codes:
 //!
 //! - 0: the run finished and the driver stayed alive (`completed`)
-//! - 1: harness failure (unknown case, no loader/device, driver error)
+//! - 1: harness failure (unknown case, crash case without the opt-in, no
+//!   loader/device, driver error)
 //! - 3: hang detected — the watchdog had to terminate the run
 //! - 4: crash detected — the driver reported `VK_ERROR_DEVICE_LOST`
+//!
+//! Crash cases (`crash_*`, `invalid_*`) are refused unless the environment
+//! sets `VIVELITE_HCF_ALLOW_CRASH=1`; see `hcf::guard`.
 
 use std::time::Duration;
 
@@ -50,6 +54,15 @@ fn run(args: &[String]) -> i32 {
         );
         return 1;
     };
+
+    let allow_crash = std::env::var(hcf::guard::ALLOW_CRASH_ENV).ok();
+    if let Err(e) = hcf::guard::check(case, allow_crash.as_deref()) {
+        eprintln!("error: {e}");
+        return 1;
+    }
+    if case.kind == hcf::CaseKind::Crash {
+        eprintln!("hcf: WARNING: {name} deliberately triggers invalid GPU behavior");
+    }
 
     eprintln!(
         "hcf: {name} — {} (timeout {}s)",

@@ -8,6 +8,7 @@ use std::fmt;
 
 use naga::back::spv::{self, Options as SpvOptions, PipelineOptions};
 use naga::front::glsl::{Frontend, Options};
+use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use naga::{Module, ShaderStage};
 
@@ -16,6 +17,12 @@ use crate::case::Case;
 /// Why a case could not be turned into SPIR-V.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslateError {
+    /// The case creates no shader (upstream `crash_copy`), so there is
+    /// nothing to translate.
+    NoShader {
+        /// The case that has no shader.
+        case: &'static str,
+    },
     /// The GLSL source does not parse.
     Parse {
         /// The case that failed.
@@ -42,6 +49,9 @@ pub enum TranslateError {
 impl fmt::Display for TranslateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TranslateError::NoShader { case } => {
+                write!(f, "case {case} has no shader to translate")
+            }
             TranslateError::Parse { case, source } => {
                 write!(f, "GLSL parse failed for {case}: {source}")
             }
@@ -62,8 +72,8 @@ impl std::error::Error for TranslateError {}
 ///
 /// # Errors
 ///
-/// Any of parse, validation, or SPIR-V generation failure; see
-/// [`TranslateError`].
+/// [`TranslateError::NoShader`] for a shaderless case, or any of parse,
+/// validation, or SPIR-V generation failure; see [`TranslateError`].
 pub fn translate(case: &Case) -> Result<Vec<u32>, TranslateError> {
     let module = parse(case)?;
     let info = validate(case, &module)?;
@@ -72,9 +82,12 @@ pub fn translate(case: &Case) -> Result<Vec<u32>, TranslateError> {
 
 /// Parses the case's GLSL into a `naga` module for the compute stage.
 fn parse(case: &Case) -> Result<Module, TranslateError> {
+    let shader = case
+        .shader
+        .ok_or(TranslateError::NoShader { case: case.name })?;
     let options = Options::from(ShaderStage::Compute);
     Frontend::default()
-        .parse(&options, case.shader)
+        .parse(&options, shader)
         .map_err(|e| TranslateError::Parse {
             case: case.name,
             source: e.to_string(),
@@ -105,6 +118,15 @@ fn write(
 ) -> Result<Vec<u32>, TranslateError> {
     let options = SpvOptions {
         lang_version: (1, 0),
+        // Unchecked, so an out-of-range index reaches the hardware as it does
+        // in upstream's glslang output. The crash cases depend on this: a
+        // clamping policy would silently turn `invalid_local_array_access`
+        // into a valid read.
+        bounds_check_policies: BoundsCheckPolicies {
+            index: BoundsCheckPolicy::Unchecked,
+            buffer: BoundsCheckPolicy::Unchecked,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let pipeline = PipelineOptions {
@@ -120,13 +142,26 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::case::{BufferInit, CaseKind, Recipe};
 
     /// SPIR-V magic number, little-endian words: 0x0723_0203.
     const MAGIC: u32 = 0x0723_0203;
 
+    /// A throwaway case for the error-path tests.
+    fn fixture(name: &'static str, shader: Option<&'static str>) -> Case {
+        Case {
+            name,
+            summary: "test fixture",
+            kind: CaseKind::Hang,
+            shader,
+            init: BufferInit::Default,
+            recipe: Recipe::InfiniteLoop,
+        }
+    }
+
     #[test]
-    fn every_case_translates_to_valid_spirv_1_0() {
-        for case in crate::case::cases() {
+    fn every_case_with_a_shader_translates_to_valid_spirv_1_0() {
+        for case in crate::case::cases().iter().filter(|c| c.shader.is_some()) {
             let words = translate(case).expect(case.name);
             assert_eq!(words[0], MAGIC, "case {}", case.name);
             assert_eq!(words[1] >> 16, 1, "case {}: version", case.name);
@@ -135,14 +170,19 @@ mod tests {
     }
 
     #[test]
+    fn shaderless_crash_copy_reports_no_shader() {
+        let case = crate::case::case("crash_copy").unwrap();
+        let err = translate(case).expect_err("crash_copy has no shader");
+        assert_eq!(err, TranslateError::NoShader { case: "crash_copy" });
+        assert_eq!(
+            err.to_string(),
+            "case crash_copy has no shader to translate"
+        );
+    }
+
+    #[test]
     fn broken_glsl_reports_a_parse_error() {
-        let case = Case {
-            name: "broken",
-            summary: "test fixture",
-            shader: "#version 450\nvoid main() {",
-            init: crate::case::BufferInit::Default,
-            recipe: crate::case::Recipe::InfiniteLoop,
-        };
+        let case = fixture("broken", Some("#version 450\nvoid main() {"));
         let err = translate(&case).expect_err("broken GLSL must not translate");
         assert!(
             err.to_string().starts_with("GLSL parse failed for broken"),
@@ -154,17 +194,16 @@ mod tests {
     fn double_precision_reports_a_validation_error() {
         // `double` parses fine but the IR needs the FLOAT64 capability,
         // which the validator deliberately does not allow.
-        let case = Case {
-            name: "doubled",
-            summary: "test fixture",
-            shader: "\
+        let case = fixture(
+            "doubled",
+            Some(
+                "\
 #version 450
 layout(local_size_x = 1) in;
 void main() { double d = double(1.0); d += 1.0; }
 ",
-            init: crate::case::BufferInit::Default,
-            recipe: crate::case::Recipe::InfiniteLoop,
-        };
+            ),
+        );
         let err = translate(&case).expect_err("double precision must not translate");
         assert!(
             err.to_string()
@@ -190,6 +229,7 @@ void main() { double d = double(1.0); d += 1.0; }
     #[test]
     fn all_error_variants_render_their_case_name() {
         let variants = [
+            TranslateError::NoShader { case: "c" },
             TranslateError::Parse {
                 case: "c",
                 source: "s".into(),
@@ -203,7 +243,7 @@ void main() { double d = double(1.0); d += 1.0; }
                 source: "s".into(),
             },
         ];
-        assert_eq!(variants.len(), 3, "all variants rendered");
+        assert_eq!(variants.len(), 4, "all variants rendered");
         for v in &variants {
             let text = v.to_string();
             assert!(text.contains("c"), "{text}");

@@ -8,6 +8,10 @@
 //!
 //! The runner inherits stdio, so its live progress output and the
 //! watchdog's last words are visible here.
+//!
+//! Crash cases (`crash_*`, `invalid_*`) deliberately issue invalid GPU work,
+//! so they also need `VIVELITE_HCF_ALLOW_CRASH=1` in the environment. Without
+//! it this command refuses before building or spawning anything.
 
 use hcf::{EXIT_DEVICE_LOST, EXIT_HANG};
 
@@ -35,8 +39,23 @@ pub fn runner_args(case: &str, timeout_secs: u64) -> Vec<String> {
 
 /// Builds and runs one case, translating the runner's exit code into a
 /// report. The cargo binary is injected so tests can exercise the mapping
-/// without building anything.
+/// without building anything. The crash opt-in is read from the environment.
 pub fn run(cargo_bin: &str, case: &str, timeout_secs: u64) -> Result<String, String> {
+    let allow_crash = std::env::var(hcf::guard::ALLOW_CRASH_ENV).ok();
+    run_with_allow(cargo_bin, case, timeout_secs, allow_crash.as_deref())
+}
+
+/// [`run`] with the crash opt-in passed in, so the refusal is testable
+/// without touching the process environment.
+pub fn run_with_allow(
+    cargo_bin: &str,
+    case: &str,
+    timeout_secs: u64,
+    allow_crash: Option<&str>,
+) -> Result<String, String> {
+    if let Some(known) = hcf::case(case) {
+        hcf::guard::check(known, allow_crash).map_err(|e| e.to_string())?;
+    }
     let args = runner_args(case, timeout_secs);
     let status = std::process::Command::new(cargo_bin)
         .args(&args)
@@ -106,6 +125,38 @@ mod tests {
     #[test]
     fn run_reports_spawn_failures() {
         let err = run("vivelite-definitely-not-a-program", "hang_host_event", 5)
+            .expect_err("spawn must fail");
+        assert!(err.contains("could not run"), "{err}");
+    }
+
+    #[test]
+    fn crash_cases_are_refused_before_anything_is_spawned() {
+        let err = run_with_allow("vivelite-definitely-not-a-program", "crash_copy", 5, None)
+            .expect_err("refused");
+        assert!(
+            err.contains("refusing to run crash case crash_copy"),
+            "{err}"
+        );
+        assert!(!err.contains("could not run"), "{err}");
+        let err = run_with_allow("true", "crash_copy", 5, Some("true")).expect_err("refused");
+        assert!(err.contains("refusing"), "{err}");
+    }
+
+    #[test]
+    fn crash_cases_run_once_the_opt_in_is_exactly_one() {
+        let ok = run_with_allow("true", "crash_shader", 5, Some("1")).expect("opted in");
+        assert!(ok.contains("completed"), "{ok}");
+    }
+
+    #[test]
+    fn hang_cases_need_no_opt_in() {
+        let ok = run_with_allow("true", "hang_host_event", 5, None).expect("hang runs");
+        assert!(ok.contains("completed"), "{ok}");
+    }
+
+    #[test]
+    fn unknown_cases_pass_the_guard_and_fail_at_spawn() {
+        let err = run_with_allow("vivelite-definitely-not-a-program", "not_a_case", 5, None)
             .expect_err("spawn must fail");
         assert!(err.contains("could not run"), "{err}");
     }
