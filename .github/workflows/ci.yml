@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+# No apt packages are installed: the default build and tests need no system
+# libraries. The windowing stack (wayland-sys, tiny-xlib, x11-dl, xkbcommon-dl)
+# is dlopen-based in the device-ui graph, and the -sys crates only link behind
+# their `link` features. Tests use fake helper binaries, not rauc/desync.
+# rustup installs the toolchain pinned in rust-toolchain.toml on first cargo use.
+
+jobs:
+  dev:
+    name: dev gate (build, test, 100% coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned toolchain
+        run: cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: cargo xtask dev
+        run: cargo xtask dev
+
+      # Informational only: doctor checks host tools and a staged device
+      # bundle (rauc, desync, work/bundles/steamos.raucb), which a clean
+      # runner does not have, so it exits non-zero here by design.
+      - name: cargo xtask doctor (informational)
+        run: cargo xtask doctor
+        continue-on-error: true
+
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned toolchain
+        run: cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (default features)
+        run: cargo clippy --workspace --all-targets
+
+      # Compile-only check of the opt-in feature sets the dev gate never builds.
+      # Clippy and check do not link, so no Vulkan or OpenXR loader is needed.
+      - name: cargo clippy (xr feature)
+        run: cargo clippy -p vivelite-device-ui --features xr --all-targets
+
+      - name: cargo clippy (vulkan features)
+        run: cargo clippy -p vivelite-hcf -p vivelite-gfr --features vivelite-hcf/vulkan,vivelite-gfr/vulkan --all-targets
