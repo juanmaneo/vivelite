@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `device-ui` crate skeleton (device UI not yet implemented).
 - Host egui dashboard via `cargo xtask ui`.
 - `cargo xtask dev`: build, test, and 100% function/line/region coverage gate.
+- GitHub Actions CI (`.github/workflows/ci.yml`): a `dev` job running `cargo xtask dev`, and a `lint` job running `cargo fmt --check`, `cargo clippy` (default features plus the `xr` and `vulkan` feature sets), and a `Cargo.lock` freshness check. `cargo xtask doctor` runs as an informational step only. Not yet run on GitHub-hosted runners.
 - `hcf` crate: Halt and Catch Fire hang cases (`hang_infinite_loop`,
   `hang_host_event`, `hang_semaphore`, `hang_timeline_semaphore_host`) ported
   to Rust with `ash`, with GLSL kept in-tree and translated to SPIR-V at
@@ -32,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo xtask gpu-stress <case> [--timeout <secs>]`: opt-in GPU robustness
   workloads, outside `dev` and the coverage gate, with a force-exit
   watchdog (exit code 3 = hang detected, 4 = device lost).
+- `hcf` crash cases `crash_copy`, `crash_shader`, and
+  `invalid_local_array_access`, ported from upstream Halt and Catch Fire.
+  Crash cases are refused unless `VIVELITE_HCF_ALLOW_CRASH=1` is set exactly
+  (`hcf::guard`, enforced by `gpu-stress` and `hcf-runner`). Expected outcomes
+  are not guaranteed: some drivers survive these workloads. Device execution is
+  not yet verified on hardware.
 - `gfr` crate: pure-Rust marker plans and flight analysis, plus opt-in Vulkan
   AMD-marker and portable compute-marker backends; `cargo xtask gfr-probe`
   checks marker submission/readback. The portable path is intended for Adreno;
@@ -82,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tests no longer write scratch directories to the system temp dir: `wine` prefix tests use `target/tmp`, and the `bundle` missing-binary tests use their own `tempfile` directory.
 - `wine`: `version()` reads the Wine version and build strings through the null-safe `wine_sys::cstr`.
 - `device-ui`: an XR render failure releases the swapchain image and closes the frame before returning the error, keeping the runtime's frame loop balanced.
 - `hcf`: the watchdog returns an error when its thread cannot start instead of silently running without one.

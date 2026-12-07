@@ -81,8 +81,12 @@ face. Unsafe blocks outside `-sys` crates are banned by workspace lints
   Vulkan 1.1+ plus timeline-semaphore support (core 1.2 or
   `VK_KHR_timeline_semaphore`); unsupported devices fail closed. GPU workloads
   remain opt-in and must only run under the watchdog.
-- [ ] Port crash cases. These deliberately exercise invalid GPU behavior and
-  should only be tested on an isolated device with a recovery path.
+- [x] Port crash cases (`crash_copy`, `crash_shader`,
+  `invalid_local_array_access`) to `crates/hcf`. These deliberately exercise
+  invalid GPU behavior, so they only run with `VIVELITE_HCF_ALLOW_CRASH=1`
+  (refused otherwise by both `gpu-stress` and `hcf-runner`). Run them only on
+  an isolated device with a recovery path; on-device validation is pending.
+  Example: `VIVELITE_HCF_ALLOW_CRASH=1 cargo xtask gpu-stress crash_copy --timeout 60`
 - [x] Render the iced overlay into OpenXR swapchain images: the
   `device-ui` `xr` feature creates the wgpu Vulkan device, hands its raw
   handles to the runtime as the session's graphics binding, and renders

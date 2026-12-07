@@ -80,4 +80,4 @@ run" layer; the trust model is identical.
 3. ⬜ Stage a real Steam Frame image; pin component list to its layout
 4. ⬜ Wine/FEX smoke test inside proot on-device
 5. ✅ iced overlay frontend on the OpenXR compositor (`device-ui` `xr` feature: wgpu Vulkan shared-device graphics binding, swapchain `VkImage` → wgpu texture render path; `cargo xtask device-ui --xr`)
-6. ⬜ CI (GitHub Actions): cargo test --workspace + xtask doctor
+6. ✅ CI (GitHub Actions): `.github/workflows/ci.yml` runs `cargo xtask dev` plus fmt/clippy; `cargo xtask doctor` is informational. Not yet run on GitHub-hosted runners
